@@ -1,0 +1,181 @@
+// publish.mjs — 把本地 live.json 加密后发布到 GitHub Pages
+// 用法:
+//   node publish.mjs --init       首次：建仓库 + 传页面 + 开 Pages + 传数据
+//   node publish.mjs              日常：只更新加密数据
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes, pbkdf2Sync, createCipheriv, createHash } from 'node:crypto';
+
+const DIR = dirname(fileURLToPath(import.meta.url));
+const SITE = join(DIR, 'site');
+const API = 'https://api.github.com';
+
+const tokenFile = join(DIR, '.gh_token');
+const TOKEN = process.env.GH_TOKEN || (existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : '');
+const OWNER = process.env.GH_OWNER || 'tianyueshuping18';
+const REPO = process.env.GH_REPO || 'stock-dashboard';
+const INIT = process.argv.includes('--init');
+const FORCE = process.argv.includes('--force');
+
+if (!TOKEN) { console.error('缺少 token：请确认 tools/live/.gh_token 存在'); process.exit(1); }
+
+const H = {
+  authorization: `Bearer ${TOKEN}`,
+  accept: 'application/vnd.github+json',
+  'user-agent': 'dsh-dashboard',
+  'content-type': 'application/json'
+};
+
+async function api(path, opts = {}) {
+  const r = await fetch(`${API}${path}`, { ...opts, headers: { ...H, ...(opts.headers || {}) } });
+  const txt = await r.text();
+  let j = null;
+  try { j = txt ? JSON.parse(txt) : null; } catch { j = { raw: txt }; }
+  if (!r.ok) {
+    const err = new Error(`${r.status} ${path} -> ${j?.message || txt.slice(0, 200)}`);
+    err.status = r.status;
+    throw err;
+  }
+  return j;
+}
+
+// ---------- 加密 ----------
+function encrypt(plaintext, password) {
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const key = pbkdf2Sync(password, salt, 310000, 32, 'sha256');
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([c.update(plaintext, 'utf8'), c.final()]);
+  const tag = c.getAuthTag();
+  return JSON.stringify({
+    v: 1,
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    ct: Buffer.concat([ct, tag]).toString('base64')
+  }, null, 1);
+}
+
+// ---------- 上传（存在则更新）----------
+async function putFile(path, contentBuffer, message) {
+  const b64 = contentBuffer.toString('base64');
+  let sha;
+  try {
+    const cur = await api(`/repos/${OWNER}/${REPO}/contents/${path}?ref=main`);
+    sha = cur.sha;
+  } catch (e) { if (e.status !== 404) throw e; }
+
+  const body = { message, content: b64, branch: 'main' };
+  if (sha) body.sha = sha;
+  await api(`/repos/${OWNER}/${REPO}/contents/${path}`, { method: 'PUT', body: JSON.stringify(body) });
+  return path;
+}
+
+// ---------- 主流程 ----------
+async function main() {
+  const pwdFile = join(DIR, 'password.txt');
+  if (!existsSync(pwdFile)) { console.error('缺少 password.txt'); process.exit(1); }
+  const password = readFileSync(pwdFile, 'utf8').trim();
+
+  if (INIT) {
+    // 1) 建仓库（已存在则忽略）
+    try {
+      await api('/user/repos', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: REPO,
+          private: false,
+          description: '加密盯盘台 · 仅本人可解密',
+          has_issues: false, has_wiki: false, has_projects: false,
+          auto_init: false
+        })
+      });
+      console.log(`✓ 仓库已创建: ${OWNER}/${REPO}`);
+    } catch (e) {
+      if (e.status === 422) console.log(`· 仓库已存在: ${OWNER}/${REPO}`);
+      else throw e;
+    }
+    // 2) 传页面
+    await putFile('index.html', readFileSync(join(SITE, 'index.html')), 'add dashboard page');
+    console.log('✓ index.html 已上传');
+  }
+
+  // 3) 组织数据并加密
+  const live = JSON.parse(readFileSync(join(DIR, 'live.json'), 'utf8'));
+  const note = existsSync(join(DIR, 'note.md')) ? readFileSync(join(DIR, 'note.md'), 'utf8') : '';
+  const beat = new Date().toISOString();
+  const payload = {
+    clock: live.clock,
+    ts: live.ts,
+    beat,
+    market: live.market,
+    rows: { a: live.a, sg: live.sg },
+    totals: live.totals,
+    signals: live.signals,
+    indexes: live.indexes || [],
+    note,
+    ntfy: (existsSync(join(DIR, '.ntfy_topic')) ? readFileSync(join(DIR, '.ntfy_topic'), 'utf8').trim() : null)
+  };
+
+  // 隧道地址（仅工作日 9-18 有效），过期就不发
+  const tf = join(DIR, 'tunnel.json');
+  if (existsSync(tf)) {
+    try {
+      const t = JSON.parse(readFileSync(tf, 'utf8').replace(/^\uFEFF/, ''));
+      if (t.url) {
+        let alive = (Date.now() - new Date(t.ts).getTime()) < 15 * 60 * 1000;
+        if (!alive) {
+          // 时间戳旧了不代表死了：直接探活
+          try {
+            const c = await fetch(t.url + '/phone', { method: 'GET', signal: AbortSignal.timeout(4000) });
+            alive = c.ok;
+            if (alive) {
+              // 顺手续命，别再每个周期都探一次
+              writeFileSync(tf, JSON.stringify({ url: t.url, ts: new Date().toISOString() }), 'utf8');
+            }
+          } catch { alive = false; }
+        }
+        if (alive) payload.tunnel = { url: t.url, ts: t.ts };
+      }
+    } catch {}
+  }
+
+  // 只有"实质内容"变化才提交（价格/信号/备注/开闭市/隧道），避免 commit 刷屏
+  const core = JSON.stringify({
+    market: payload.market, rows: payload.rows,
+    totals: payload.totals, signals: payload.signals, note, indexes: payload.indexes,
+    tunnel: payload.tunnel || null
+  });
+  const hash = createHash('sha256').update(core).digest('hex');
+  const lastFile = join(DIR, '.last_hash');
+  const pubFile = join(DIR, '.last_pub');
+  const prev = existsSync(lastFile) ? readFileSync(lastFile, 'utf8').trim() : '';
+  const lastPub = existsSync(pubFile) ? new Date(readFileSync(pubFile, 'utf8').trim()).getTime() : 0;
+  const stale = (Date.now() - lastPub) > 20 * 60 * 1000;
+
+  if (!INIT && !FORCE && prev === hash && !stale) { console.log('· 数据无变化，跳过'); return; }
+
+  const enc = encrypt(JSON.stringify(payload), password);
+  await putFile('data.enc', Buffer.from(enc, 'utf8'), `data ${live.clock}`);
+  writeFileSync(lastFile, hash);
+  writeFileSync(pubFile, beat);
+  console.log(`✓ data.enc 已更新 (${(enc.length / 1024).toFixed(1)} KB) ${live.clock}`);
+
+  if (INIT) {
+    // 4) 开启 Pages
+    try {
+      await api(`/repos/${OWNER}/${REPO}/pages`, {
+        method: 'POST',
+        body: JSON.stringify({ source: { branch: 'main', path: '/' } })
+      });
+      console.log('✓ GitHub Pages 已开启');
+    } catch (e) {
+      if (e.status === 409) console.log('· Pages 已经开过');
+      else console.log(`! Pages 开启失败: ${e.message}`);
+    }
+    const p = await api(`/repos/${OWNER}/${REPO}/pages`);
+    console.log(`\n公网地址: ${p.html_url}`);
+  }
+}
+
+main().catch((e) => { console.error('失败:', e.message); process.exit(1); });
