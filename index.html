@@ -406,36 +406,84 @@ async function qDel(id) {
   });
 }
 
+// ntfy 的请求头只能是 latin1：文件名/文字里一旦有中文，浏览器在执行 fetch 之前
+// 就抛 TypeError（“Cannot convert argument to a ByteString”），图片因此一张都发不出去，
+// 全被压进手机队列，表现就是「通道暂时不通」。所以头里的中文一律 URL 编码，
+// 本机 ntfy-in.mjs 用 decodeURIComponent 还原。
+const NTFY_API = 'https://ntfy.sh';
+const TAG_NOTE = 'watch-note';
+const TAG_PHOTO = 'watch-photo';
+
+function b64ToArr(b64) {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+function ntfyPut(topic, f, caption) {
+  return fetch(NTFY_API + '/' + encodeURIComponent(topic), {
+    method: 'PUT',
+    headers: {
+      'Filename': encodeURIComponent(f.name || 'shot.jpg'),
+      'Title': TAG_PHOTO,
+      'Tags': TAG_PHOTO,
+      'Message': encodeURIComponent(caption || '来自盯盘台的照片')
+    },
+    body: b64ToArr(f.data)
+  });
+}
+
+function ntfyText(topic, txt) {
+  // 正文放在 body 里（不是请求头），中文没问题
+  return fetch(NTFY_API + '/' + encodeURIComponent(topic), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Title': TAG_NOTE,
+      'Tags': TAG_NOTE,
+      'Priority': '3'
+    },
+    body: txt
+  });
+}
+
 async function tryPost(base, rec) {
+  const files = rec.files || [];
+  const txt = String(rec.text || '').trim();
   if (base.startsWith('ntfy:')) {
     const topic = base.slice(5);
-    const files = rec.files || [];
-    let okAny = false;
-    // 图片：一条一条 PUT，ntfy 把它存成附件，本机 ntfy-in 去下载
-    for (const f of files) {
-      const bin = atob(f.data);
-      const arr = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-      const r = await fetch('https://ntfy.sh/' + topic, {
-        method: 'PUT',
-        headers: { 'Filename': f.name || 'shot.jpg', 'Message': '来自盯盘台的照片' },
-        body: arr
-      });
-      if (!r.ok) throw new Error('ntfy 图片上传失败 ' + r.status);
-      okAny = true;
+    const fails = [];
+    let sent = 0;
+    // ntfy 一条消息只带一个附件：一张一张 PUT，附件落在本机 imports/phone/
+    for (let i = 0; i < files.length; i++) {
+      const caption = i === 0 && txt ? txt : '来自盯盘台的照片';
+      try {
+        const r = await ntfyPut(topic, files[i], caption);
+        if (!r.ok) throw new Error(r.status === 413 ? '图片太大（上限约 15MB）' : 'ntfy ' + r.status);
+        sent++;
+      } catch (e) {
+        fails.push((files[i].name || '图片') + '：' + (e && e.message ? e.message : '上传失败'));
+      }
     }
-    // 文字：JSON 发布，标题用正文首句
-    const txt = (rec.text || '').trim();
-    if (txt) {
-      const r = await fetch('https://ntfy.sh', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ topic, message: txt, title: '盯盘台留言' })
-      });
-      if (!r.ok) throw new Error('ntfy 文字发布失败 ' + r.status);
-      okAny = true;
+    // 有图时文字已经随第一张图带过去了，不再单发，免得电脑那边读两遍
+    if (!files.length && txt) {
+      try {
+        const r = await ntfyText(topic, txt);
+        if (!r.ok) throw new Error('ntfy ' + r.status);
+        sent++;
+      } catch (e) {
+        fails.push('文字：' + (e && e.message ? e.message : '发送失败'));
+      }
     }
-    return { ok: okAny };
+    if (!sent) return { ok: false, msg: fails.join('；') || '没有内容' };
+    if (fails.length) return { ok: false, msg: fails.join('；') };
+    return {
+      ok: true,
+      detail: [files.length
+        ? '照片 ' + files.length + ' 张已到电脑' + (txt ? '（说明随第一张一起发了）' : '')
+        : '文字已到电脑']
+    };
   }
   const r = await fetch(base + '/phone', {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -478,6 +526,12 @@ function wireSend2() {
     const list = [...$('sFiles').files].slice(0, 6);
     const text = $('sText').value;
     if (!list.length && !text.trim()) { msg.className = 'hint'; msg.textContent = '没有内容'; return; }
+    const tooBig = list.find((f) => f.size > 15 * 1024 * 1024);
+    if (tooBig) {
+      msg.className = 'hint down';
+      msg.textContent = '「' + tooBig.name + '」超过 15MB，换小一点的（可以先压缩或裁一下）';
+      return;
+    }
     go.disabled = true; go.textContent = '上传中…'; msg.textContent = '';
     const files = [];
     try { for (const f of list) files.push(await readAsB64(f)); } catch {}
@@ -490,6 +544,7 @@ function wireSend2() {
         base = sendBase();
       } catch {}
     }
+    let why = '';
     if (base !== null) {
       try {
         const j = await tryPost(base, rec);
@@ -500,18 +555,25 @@ function wireSend2() {
           go.disabled = false; go.textContent = '发送到电脑';
           return;
         }
-        if (j.msg && j.msg.indexOf('密码') >= 0) {
-          msg.className = 'hint down'; msg.textContent = j.msg;
+        why = j.msg || '';
+        if (why.indexOf('密码') >= 0) {
+          msg.className = 'hint down'; msg.textContent = why;
           go.disabled = false; go.textContent = '发送到电脑';
           return;
         }
-      } catch { /* 落到队列 */ }
+      } catch (e) { why = (e && e.message) ? e.message : '网络错误'; }
+      if (why.indexOf('太大') >= 0) {
+        msg.className = 'hint down'; msg.textContent = why;
+        go.disabled = false; go.textContent = '发送到电脑';
+        return;
+      }
     }
     try {
       await qAdd(rec);
       const n = (await qAll()).length;
       msg.className = 'hint';
-      msg.textContent = '通道暂时不通，已存在手机上（' + n + ' 条）。电脑一上线会自动补发，别删这个页面。';
+      msg.textContent = (base === null ? '通道暂时不通' : ('没发出去（' + (why || '发送失败') + '）')) +
+        '，已存在手机上（' + n + ' 条）。网络一恢复或电脑一上线会自动补发，别删这个页面。';
       $('sText').value = ''; $('sFiles').value = '';
     } catch (e) {
       msg.className = 'hint down'; msg.textContent = '手机存储失败：' + e.message;
