@@ -52,7 +52,7 @@ jobs:
             const fs=require('fs');
             const j=JSON.parse(fs.readFileSync('tools/live/live.json','utf8'));
             console.log('clock', j.clock, '开市', JSON.stringify(j.market));
-            for(const r of j.a) console.log(' ', r.name, r.price, r.chgPct+'%');
+            console.log('quotes', (j.a||[]).length);
             console.log('信号', j.signals.length);
           "
 
@@ -76,7 +76,7 @@ jobs:
           GH_REPO: stock-dashboard
         run: node tools/live/publish.mjs --force
 
-      # 把"已经推过哪条信号"的状态存回仓库，避免每 10 分钟重复轰手机
+      # 把已经推过哪条信号的状态存回仓库，避免每 10 分钟重复轰手机
       - name: 保存推送状态
         run: |
           if [ -f tools/live/.notified.json ]; then
