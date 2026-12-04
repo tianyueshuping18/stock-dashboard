@@ -329,45 +329,6 @@ function readAsB64(f) {
   });
 }
 
-function wireSend() {
-  const btn = $('sendBtn'), form = $('sendForm'), go = $('sGo'), msg = $('sMsg');
-  if (!btn || btn.dataset.wired) return;
-  btn.dataset.wired = '1';
-  btn.onclick = () => form.classList.toggle('hidden');
-  go.onclick = async () => {
-    let base = sendBase();
-    if (base === null && PASSWORD) {
-      try {
-        const fresh = await loadData(PASSWORD);
-        TUNNEL = fresh.tunnel ? fresh.tunnel.url : null; NTFY_TOPIC = fresh.ntfy || null;
-        base = sendBase();
-      } catch {}
-    }
-    if (base === null) { msg.className = 'hint'; msg.textContent = '通道暂时不通，已存到手机队列，恢复后自动补发'; return; }
-    const pin = PASSWORD || $('sPin').value.trim();
-    if (!pin) { msg.textContent = '先填 6 位密码'; return; }
-    go.disabled = true; go.textContent = '上传中…'; msg.textContent = '';
-    try {
-      const list = [...$('sFiles').files].slice(0, 6);
-      const files = [];
-      for (const f of list) files.push(await readAsB64(f));
-      const r = await fetch(base + '/phone', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ pin, text: $('sText').value, files })
-      });
-      const j = await r.json();
-      if (j.ok) {
-        msg.className = 'hint up';
-        msg.innerHTML = '已收到 ✓<br>' + (j.detail || []).join('<br>');
-        $('sText').value = ''; $('sFiles').value = '';
-      } else { msg.className = 'hint down'; msg.textContent = j.msg || '失败'; }
-    } catch (e) {
-      msg.className = 'hint down';
-      msg.textContent = '网络错误：' + e.message;
-    }
-    go.disabled = false; go.textContent = '发送到电脑';
-  };
-}
 // ─── 离线队列：发不出去就先存在手机上，通道恢复自动补发 ──────────
 const DB_NAME = 'dshoutbox', STORE = 'q';
 
