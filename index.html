@@ -187,15 +187,17 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
   <section class="view" id="v-send">
     <div class="phead"><h2>发给我</h2><span class="sub">发照片或写一句话，我这边会收到</span></div>
     <div class="sendwrap">
-      <button id="sendBtn" class="sendbtn">📷 发照片 / 记一笔操作</button>
+      <button id="sendBtn" class="sendbtn">📷 发照片 / 记一笔</button>
       <div class="sendform hidden" id="sendForm">
         <div class="row2">
           <input type="hidden" id="sPin">
         </div>
         <input type="file" id="sFiles" accept="image/*" multiple>
-        <textarea id="sText" placeholder="买入 某某股份 1000股 4.14&#10;卖出 某某银行 500股 4.58&#10;清仓 某某ETF&#10;（也可以随便写一句话，我会回你手机上）"></textarea>
-        <button id="sGo" class="sendbtn">发送到电脑</button>
+        <textarea id="sText" placeholder="记: 买入 某某股份 1000股 4.14&#10;记: 卖出 某某银行 500股 4.58&#10;（写一句话直接进电脑的 inbox，不进投资会话）"></textarea>
+        <button id="sGo" class="sendbtn">记一笔（直送 ntfy）</button>
+        <button id="sGoDsh" class="sendbtn" style="margin-top:8px;background:#1e2836">还是发到电脑（旧通道 · DSH）</button>
         <div class="hint" id="sMsg"></div>
+        <div class="hint" id="sTopic">记账号通道：解锁后显示</div>
       </div>
     </div>
   </section>
@@ -375,6 +377,145 @@ const NTFY_API = 'https://ntfy.sh';
 const TAG_NOTE = 'watch-note';
 const TAG_PHOTO = 'watch-photo';
 
+/* ── 记账号通道：topic 由口令派生，代码里没有明文 topic ─────────────
+   页面直连 ntfy.sh，桥单独订阅这个 topic，写进 ~/work/inbox/，
+   不进 DSH 会话（避免污染投资上下文）。
+   salt / 轮数 / 取字节数必须与 ntfy-bridge/bridge.mjs 完全一致：
+     PBKDF2-SHA256(口令, 'dsh-note/channel/v1', 310000) → 前 22 字节 → base64url
+   ntfy topic 允许 [A-Za-z0-9_-]，base64url 正好落在这个字符集里。 */
+const NOTE_SALT = 'dsh-note/channel/v1';
+const NOTE_ITER = 310000;
+const NOTE_MAX_BYTES = 2 * 1024 * 1024;
+let NOTE_TOPIC = null;
+
+function b64urlBytes(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function deriveNoteTopic(pw) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw),
+    'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: new TextEncoder().encode(NOTE_SALT), iterations: NOTE_ITER, hash: 'SHA-256' },
+    base, 256);
+  return 'dsh-note-' + b64urlBytes(new Uint8Array(bits).slice(0, 22));
+}
+
+async function noteTopic() {
+  if (NOTE_TOPIC) return NOTE_TOPIC;
+  if (!PASSWORD) throw new Error('请先解锁页面');
+  NOTE_TOPIC = await deriveNoteTopic(PASSWORD);
+  return NOTE_TOPIC;
+}
+
+function showNoteTopic() {
+  const el = $('sTopic');
+  if (!el) return;
+  if (!PASSWORD) { el.className = 'hint'; el.textContent = '记账号通道：解锁后显示'; return; }
+  if (NOTE_TOPIC) {
+    el.className = 'hint';
+    el.textContent = '记账号 topic ' + NOTE_TOPIC.slice(0, 17) + '… （前 8 位指纹 ' +
+      NOTE_TOPIC.slice(9, 17) + '，桥日志里应一致）';
+    return;
+  }
+  el.className = 'hint';
+  el.textContent = '记账号通道：正在派生…';
+  deriveNoteTopic(PASSWORD).then((t) => { NOTE_TOPIC = t; showNoteTopic(); })
+    .catch((e) => { el.textContent = '记账号通道派生失败：' + (e && e.message ? e.message : e); });
+}
+
+// ntfy.sh 有多条 A 记录，偶尔挑到不通的那条：只在 fetch 抛错时重试，HTTP 错误不重试
+async function fetchRetry(make, tries = 2) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await make(); } catch (e) { last = e; if (i + 1 < tries) await new Promise((r) => setTimeout(r, 600)); }
+  }
+  throw last;
+}
+
+const netErr = (e) => {
+  const m = (e && e.message) ? e.message : '发送失败';
+  return /Failed to fetch|fetch failed|NetworkError|Load failed/i.test(m) ? '网络不通（ntfy 不可达）' : m;
+};
+
+// 超过 2MB 的图先在浏览器里缩一遍（纯 canvas，无任何外部依赖）
+async function shrinkImage(file, maxBytes) {
+  if (file.size <= maxBytes) return file;
+  if (typeof createImageBitmap !== 'function') return null;
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { return null; }
+  const c = document.createElement('canvas');
+  const ctx = c.getContext('2d');
+  let w = bmp.width, h = bmp.height, q = 0.86, out = null;
+  for (let i = 0; i < 9; i++) {
+    c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    out = await new Promise((res) => c.toBlob(res, 'image/jpeg', q));
+    if (out && out.size <= maxBytes) return out;
+    q = Math.max(0.4, q - 0.1);
+    w *= 0.82; h *= 0.82;
+  }
+  return null;
+}
+
+// 文字：正文放 body（中文不受请求头 latin1 限制）
+function noteSendText(topic, txt) {
+  return fetch(NTFY_API + '/' + encodeURIComponent(topic), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      // 请求头必须是 latin1：标题只放 ASCII，中文一律走 body / URL 编码
+      Title: 'dsh-note', Tags: 'memo', Priority: '3'
+    },
+    body: txt
+  });
+}
+
+// 照片：PUT + Filename 头 = ntfy 的 attachment 机制，桥按 attachment.url 下载
+function noteSendFile(topic, blob, name, caption) {
+  const h = {
+    Filename: encodeURIComponent(name),
+    Title: 'dsh-note-photo', Tags: 'camera'
+  };
+  if (caption) h.Message = encodeURIComponent(caption);
+  return fetch(NTFY_API + '/' + encodeURIComponent(topic), { method: 'PUT', headers: h, body: blob });
+}
+
+async function noteSend() {
+  const list = [...$('sFiles').files].slice(0, 6);
+  const txt = $('sText').value.trim();
+  if (!list.length && !txt) return { ok: false, msg: '没有内容' };
+  let topic;
+  try { topic = await noteTopic(); } catch (e) { return { ok: false, msg: e.message || '未解锁' }; }
+  const fails = [];
+  let sent = 0;
+  for (const f of list) {
+    let blob = f;
+    try { blob = await shrinkImage(f, NOTE_MAX_BYTES); } catch { blob = null; }
+    if (!blob) { fails.push((f.name || '照片') + '：压到 2MB 内失败，先裁小一点再发'); continue; }
+    try {
+      const orig = String(f.name || 'shot.jpg');
+      const outName = blob === f ? orig : orig.replace(/\.\w+$/, '') + '.jpg';  // 压过的才是 jpeg
+      const r = await fetchRetry(() => noteSendFile(topic, blob, outName, sent === 0 ? txt : ''));
+      if (!r.ok) throw new Error(r.status === 413 ? '附件超过 ntfy 上限' : 'ntfy ' + r.status);
+      sent++;
+    } catch (e) { fails.push((f.name || '照片') + '：' + netErr(e)); }
+  }
+  if (!list.length && txt) {
+    try {
+      const r = await fetchRetry(() => noteSendText(topic, txt));
+      if (!r.ok) throw new Error(r.status === 413 ? '文字太长' : 'ntfy ' + r.status);
+      sent++;
+    } catch (e) { fails.push('文字：' + netErr(e)); }
+  }
+  if (sent && !fails.length) return { ok: true, msg: '已记下' };
+  if (sent) return { ok: true, msg: '已记下 ' + sent + ' 条；' + fails.join('；') };
+  return { ok: false, msg: fails.join('；') || '没发出去（检查网络）' };
+}
+
 function b64ToArr(b64) {
   const bin = atob(b64);
   const arr = new Uint8Array(bin.length);
@@ -479,9 +620,26 @@ function wireSend2() {
   const btn = $('sendBtn'), form = $('sendForm'), go = $('sGo'), msg = $('sMsg');
   if (!btn || btn.dataset.w2) return;
   btn.dataset.w2 = '1';
-  btn.onclick = () => { form.classList.toggle('hidden'); flushQueue(); };
+  btn.onclick = () => { form.classList.toggle('hidden'); showNoteTopic(); flushQueue(); };
 
+  // 主按钮：直连 ntfy 的记账号 topic（文字、照片都走它），不进 DSH 会话
   go.onclick = async () => {
+    if (!PASSWORD && !$('sPin').value.trim()) {
+      msg.className = 'hint down'; msg.textContent = '请先解锁页面'; return;
+    }
+    go.disabled = true; go.textContent = '发送中…'; msg.className = 'hint'; msg.textContent = '';
+    let r;
+    try { r = await noteSend(); } catch (e) { r = { ok: false, msg: netErr(e) }; }
+    msg.className = 'hint ' + (r.ok ? 'up' : 'down');
+    msg.textContent = r.msg;
+    if (r.ok) { $('sText').value = ''; $('sFiles').value = ''; }
+    go.disabled = false; go.textContent = '记一笔（直送 ntfy）';
+  };
+  showNoteTopic();
+
+  // 旧通道（发到电脑上的 DSH）：保留原能力，只是不再是主按钮
+  const goDsh = $('sGoDsh');
+  if (goDsh) goDsh.onclick = async () => {
     const pin = PASSWORD || $('sPin').value.trim();
     if (!pin) { msg.className = 'hint down'; msg.textContent = '请先解锁页面'; return; }
     const list = [...$('sFiles').files].slice(0, 6);
@@ -493,7 +651,7 @@ function wireSend2() {
       msg.textContent = '「' + tooBig.name + '」超过 15MB，换小一点的（可以先压缩或裁一下）';
       return;
     }
-    go.disabled = true; go.textContent = '上传中…'; msg.textContent = '';
+    goDsh.disabled = true; goDsh.textContent = '上传中…'; msg.textContent = '';
     const files = [];
     try { for (const f of list) files.push(await readAsB64(f)); } catch {}
     const rec = { pin, text, files, ts: Date.now() };
@@ -513,19 +671,19 @@ function wireSend2() {
           msg.className = 'hint up';
           msg.innerHTML = '已收到 ✓<br>' + (j.detail || []).join('<br>');
           $('sText').value = ''; $('sFiles').value = '';
-          go.disabled = false; go.textContent = '发送到电脑';
+          goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
           return;
         }
         why = j.msg || '';
         if (why.indexOf('密码') >= 0) {
           msg.className = 'hint down'; msg.textContent = why;
-          go.disabled = false; go.textContent = '发送到电脑';
+          goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
           return;
         }
       } catch (e) { why = (e && e.message) ? e.message : '网络错误'; }
       if (why.indexOf('太大') >= 0) {
         msg.className = 'hint down'; msg.textContent = why;
-        go.disabled = false; go.textContent = '发送到电脑';
+        goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
         return;
       }
     }
@@ -539,7 +697,7 @@ function wireSend2() {
     } catch (e) {
       msg.className = 'hint down'; msg.textContent = '手机存储失败：' + e.message;
     }
-    go.disabled = false; go.textContent = '发送到电脑';
+    goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
   };
 }
 function render(d) {
@@ -564,6 +722,7 @@ function render(d) {
   renderIdx(d.indexes);
   TUNNEL = d.tunnel ? d.tunnel.url : null; NTFY_TOPIC = d.ntfy || null;
   wireSend2();
+  showNoteTopic();
   if (!window.__qTimer) { window.__qTimer = setInterval(flushQueue, 60000); setTimeout(flushQueue, 1500); }
 
   const t = d.totals;
@@ -619,6 +778,7 @@ async function unlock() {
   try {
     const d = await loadData(pw);
     PASSWORD = pw;
+    NOTE_TOPIC = null;   // 口令变了，记账号 topic 必须重算
     // 密码只存在内存里，不写 sessionStorage
     $('err').textContent = '';
     render(d);
@@ -667,6 +827,7 @@ async function changePw() {
       const j = await r.json();
       if (j.ok) {
         PASSWORD = n1;
+        NOTE_TOPIC = null;
         // 改密码后同样只留内存
         $('oPw').value = $('nPw1').value = $('nPw2').value = '';
         msg.style.color = 'var(--green)';
