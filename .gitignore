@@ -1,0 +1,19 @@
+# 备份文件（rewrite-inputs.mjs 每次 apply 生成的 portfolio.enc.bak-<时间戳>）
+*.bak-*
+
+# 推送配额状态（每台机器各自一份，不该进仓库）
+.ntfy_quota.json
+
+# 本地口令与令牌（永远不进仓库）
+password.txt
+.gh_token
+.ntfy_topic
+.push_key
+.tunnel*
+
+# 运行时产物
+tools/live/live.json
+tools/live/live.json.tmp
+tools/live/logs/
+tools/live/portfolio.json
+tools/live/note.md
