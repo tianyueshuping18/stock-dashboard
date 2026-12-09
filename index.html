@@ -194,8 +194,8 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
         </div>
         <input type="file" id="sFiles" accept="image/*" multiple>
         <textarea id="sText" placeholder="记: 买入 某某股份 1000股 4.14&#10;记: 卖出 某某银行 500股 4.58&#10;（写一句话直接进电脑的 inbox，不进投资会话）"></textarea>
-        <button id="sGo" class="sendbtn">记一笔（直送 ntfy）</button>
-        <button id="sGoDsh" class="sendbtn" style="margin-top:8px;background:#1e2836">还是发到电脑（旧通道 · DSH）</button>
+        <button id="sGo" class="sendbtn">记一笔</button>
+        <button id="sGoDsh" class="sendbtn" style="margin-top:8px;background:#1e2836">现在分析</button>
         <div class="hint" id="sMsg"></div>
         <div class="hint" id="sTopic">记账号通道：解锁后显示</div>
       </div>
@@ -633,11 +633,11 @@ function wireSend2() {
     msg.className = 'hint ' + (r.ok ? 'up' : 'down');
     msg.textContent = r.msg;
     if (r.ok) { $('sText').value = ''; $('sFiles').value = ''; }
-    go.disabled = false; go.textContent = '记一笔（直送 ntfy）';
+    go.disabled = false; go.textContent = '记一笔';
   };
   showNoteTopic();
 
-  // 旧通道（发到电脑上的 DSH）：保留原能力，只是不再是主按钮
+  // 次按钮「现在分析」：直接把这条交给 DSH 会话，能力保留，只是不再是主按钮
   const goDsh = $('sGoDsh');
   if (goDsh) goDsh.onclick = async () => {
     const pin = PASSWORD || $('sPin').value.trim();
@@ -671,19 +671,19 @@ function wireSend2() {
           msg.className = 'hint up';
           msg.innerHTML = '已收到 ✓<br>' + (j.detail || []).join('<br>');
           $('sText').value = ''; $('sFiles').value = '';
-          goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
+          goDsh.disabled = false; goDsh.textContent = '现在分析';
           return;
         }
         why = j.msg || '';
         if (why.indexOf('密码') >= 0) {
           msg.className = 'hint down'; msg.textContent = why;
-          goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
+          goDsh.disabled = false; goDsh.textContent = '现在分析';
           return;
         }
       } catch (e) { why = (e && e.message) ? e.message : '网络错误'; }
       if (why.indexOf('太大') >= 0) {
         msg.className = 'hint down'; msg.textContent = why;
-        goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
+        goDsh.disabled = false; goDsh.textContent = '现在分析';
         return;
       }
     }
@@ -697,7 +697,7 @@ function wireSend2() {
     } catch (e) {
       msg.className = 'hint down'; msg.textContent = '手机存储失败：' + e.message;
     }
-    goDsh.disabled = false; goDsh.textContent = '还是发到电脑（旧通道 · DSH）';
+    goDsh.disabled = false; goDsh.textContent = '现在分析';
   };
 }
 function render(d) {
