@@ -52,7 +52,7 @@ jobs:
             const fs=require('fs');
             const j=JSON.parse(fs.readFileSync('tools/live/live.json','utf8'));
             console.log('clock', j.clock, '开市', JSON.stringify(j.market));
-            console.log('quotes', (j.a||[]).length);
+            console.log('rows', 'a='+(j.a||[]).length, 'sg='+(j.sg||[]).length, 'watch='+(j.watch||[]).length, 'indexes='+(j.indexes||[]).length, 'total='+(['a','sg','watch','indexes'].reduce((n,k)=>n+((j[k]||[]).length),0)));
             console.log('信号', j.signals.length);
           "
 
