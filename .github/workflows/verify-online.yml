@@ -1,0 +1,25 @@
+name: verify-online
+
+# 线上产物校验：用仓库 secret 解密已经发布出去的 data.enc，断言口径正确。
+# 只手动触发，不参与定时；只读，不写入任何文件。
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 校验 data.enc 口径
+        env:
+          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
+        run: node ci/verify-online.mjs
