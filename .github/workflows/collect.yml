@@ -11,8 +11,10 @@ on:
     # A股：09:30-11:30（UTC 01:30-03:30）、13:00-15:00（UTC 05:00-07:00）
     # 新加坡：09:00-12:00（UTC 01:00-04:00）、13:00-17:00（UTC 05:00-09:00）
     # 两个市场合并取并集：UTC 01:00-04:00 与 05:00-09:00
-    - cron: '*/10 1-4 * * 1-5'
-    - cron: '*/10 5-8 * * 1-5'
+    # 2026-12-12：按 YG 要求改为每 5 分钟（UTC 01:00–08:55 = SGT 09:00–16:55）
+    # 注：GitHub 免费版 cron 会被排队，实测常在 5–20 分钟之间，做不到严格 5 分钟
+    - cron: '*/5 1-4 * * 1-5'
+    - cron: '*/5 5-8 * * 1-5'
   workflow_dispatch: {}   # 手动触发，方便验证
 
 concurrency:
@@ -66,6 +68,9 @@ jobs:
             console.log('rows', 'a='+(j.a||[]).length, 'sg='+(j.sg||[]).length, 'watch='+(j.watch||[]).length, 'indexes='+(j.indexes||[]).length, 'total='+(['a','sg','watch','indexes'].reduce((n,k)=>n+((j[k]||[]).length),0)));
             console.log('信号', j.signals.length);
           "
+
+      - name: 生成当日复盘（写 note.md，随后被加密进页面）
+        run: node tools/live/daily-review.mjs || true
 
       - name: 纪律线到点推手机
         env:

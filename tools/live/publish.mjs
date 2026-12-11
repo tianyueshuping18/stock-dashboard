@@ -5,7 +5,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes, pbkdf2Sync, createCipheriv, createHash } from 'node:crypto';
+import { randomBytes, pbkdf2Sync, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const SITE = join(DIR, 'site');
@@ -71,6 +71,64 @@ async function putFile(path, contentBuffer, message) {
   return path;
 }
 
+
+// ---------- 预测打分（v1）----------
+// 目的：让「预测」可被证伪。每轮拿上一版 data.enc 里的预测，对比当前真实价，
+// 命中 = 真实价落在 p10–p90 区间内。命中率与平均误差写进 payload.pred，页面直接显示。
+// 任何异常都不许影响发布：整段包在 try 里，失败就当作没有历史。
+function decryptEnvelope(text, password) {
+  const env = JSON.parse(text);
+  const all = Buffer.from(env.ct, 'base64');
+  const key = pbkdf2Sync(password, Buffer.from(env.salt, 'base64'), 310000, 32, 'sha256');
+  const d = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
+  d.setAuthTag(all.subarray(all.length - 16));
+  return Buffer.concat([d.update(all.subarray(0, all.length - 16)), d.final()]).toString('utf8');
+}
+
+async function loadPrevPayload(password) {
+  try {
+    const j = await api(`/repos/${OWNER}/${REPO}/contents/data.enc?ref=main`);
+    if (!j?.content) return null;
+    return JSON.parse(decryptEnvelope(Buffer.from(j.content, 'base64').toString('utf8'), password));
+  } catch { return null; }
+}
+
+function scorePrev(prev, liveRows) {
+  if (!prev || !Array.isArray(prev.rows)) return { scored: [], summary: null };
+  const prevRows = [...(prev.rows.a || []), ...(prev.rows.sg || [])];
+  const byCode = new Map(prevRows.filter((r) => r && r.fc).map((r) => [r.code, r]));
+  const now = Date.now();
+  const out = [];
+  for (const r of liveRows) {
+    const p = byCode.get(r.code);
+    if (!p || !p.fc || !p.fc.horizons) continue;
+    const mins = (now - new Date(p.fc.ts).getTime()) / 60000;
+    if (!(mins > 0) || r.price == null) continue;
+    const pick = (h, need) => {
+      const x = p.fc.horizons[h];
+      if (!x || mins < need) return null;
+      const hit = r.price >= x.p10 && r.price <= x.p90;
+      return { hit: hit ? 1 : 0, errPct: ((r.price - x.p50) / x.p50) * 100 };
+    };
+    const h5 = pick('h5m', 5);
+    const h1 = pick('h1h', 60);
+    if (!h5 && !h1) continue;
+    out.push({ code: r.code, at: new Date().toISOString(), mins: Math.round(mins), h5m: h5, h1h: h1 });
+  }
+  return { scored: out, summary: null };
+}
+
+function summarize(hist) {
+  const flat = (k) => hist.map((x) => x[k]).filter(Boolean);
+  const st = (arr, key) => {
+    if (!arr.length) return null;
+    const hit = arr.reduce((a, b) => a + b.hit, 0) / arr.length;
+    const mae = arr.reduce((a, b) => a + Math.abs(b.errPct), 0) / arr.length;
+    return { n: arr.length, hitRate: Math.round(hit * 1000) / 10, mae: Math.round(mae * 100) / 100 };
+  };
+  return { h5m: st(flat('h5m')), h1h: st(flat('h1h')) };
+}
+
 // ---------- 主流程 ----------
 async function main() {
   const pwdFile = join(DIR, 'password.txt');
@@ -104,7 +162,18 @@ async function main() {
   const live = JSON.parse(readFileSync(join(DIR, 'live.json'), 'utf8'));
   const note = existsSync(join(DIR, 'note.md')) ? readFileSync(join(DIR, 'note.md'), 'utf8') : '';
   const beat = new Date().toISOString();
+  // 预测打分（best-effort，失败不影响发布）
+  let predHistory = [];
+  try {
+    const prevPayload = await loadPrevPayload(password);
+    const prevHist = Array.isArray(prevPayload?.pred?.history) ? prevPayload.pred.history : [];
+    const liveRows = [...(live.a || []), ...(live.sg || [])];
+    const { scored } = scorePrev(prevPayload, liveRows);
+    predHistory = [...prevHist, ...scored].slice(-240);
+  } catch (e) { console.log('· 预测打分跳过: ' + (e?.message || e)); }
+
   const payload = {
+    pred: { history: predHistory, summary: summarize(predHistory) },
     clock: live.clock,
     ts: live.ts,
     beat,
