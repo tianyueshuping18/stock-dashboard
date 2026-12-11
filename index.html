@@ -126,6 +126,7 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
   <a href="#/overview" data-v="overview"><span class="ic">◎</span>总览</a>
   <a href="#/positions" data-v="positions"><span class="ic">▤</span>持仓明细</a>
   <a href="#/signals" data-v="signals"><span class="ic">⚑</span>纪律线</a>
+  <a href="#/forecast" data-v="forecast"><span class="ic">◭</span>预测</a>
   <a href="#/review" data-v="review"><span class="ic">✎</span>今日复盘</a>
   <a href="#/logic" data-v="logic"><span class="ic">◈</span>我们的逻辑</a>
   <a href="#/send" data-v="send"><span class="ic">📷</span>发给我</a>
@@ -149,8 +150,9 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
     <div class="phead"><h2>大盘实时</h2><span class="sub">点左上角 ☰ 切换页面</span></div>
     <div class="idx" id="idx"></div>
     <div class="navgrid">
-      <a class="navcard" href="#/positions"><div class="t">持仓明细 ▸</div><div class="d">7 支 A股 + 6 支新加坡</div></a>
-      <a class="navcard" href="#/signals"><div class="t">纪律线 ▸</div><div class="d">到点会推你手机</div></a>
+      <a class="navcard" href="#/positions"><div class="t">持仓明细 ▸</div><div class="d">A股 + 新加坡，全部持仓</div></a>
+      <a class="navcard" href="#/signals"><div class="t">纪律线 ▸</div><div class="d">到点会推你手机</div>
+      <a class="navcard" href="#/forecast"><div class="t">预测 ▸</div><div class="d">5 分钟 / 1 小时 / 收盘前</div></a></a>
       <a class="navcard" href="#/review"><div class="t">今日复盘 ▸</div><div class="d">大盘、账户、明日操作</div></a>
       <a class="navcard" href="#/logic"><div class="t">我们的逻辑 ▸</div><div class="d">吃息 + 左侧交易框架</div></a>
       <a class="navcard" href="#/send"><div class="t">发给我 ▸</div><div class="d">发照片 / 记一笔操作</div></a>
@@ -169,6 +171,18 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
   <section class="view" id="v-signals">
     <div class="phead"><h2>纪律线</h2><span class="sub">按我们的逻辑定的规则</span></div>
     <div id="signals"></div>
+  </section>
+
+  <!-- 预测 -->
+  <section class="view" id="v-forecast">
+    <div class="phead"><h2>盘中预测</h2><span class="sub">中位路径 + 80% 概率带</span></div>
+    <div id="fcTop" class="hint" style="margin-bottom:10px"></div>
+    <div id="fcBody"></div>
+    <div class="hint" style="margin-top:14px;line-height:1.7">
+      这不是确定性预测。每一格给的是<b>中位价</b>与<b>80% 概率带</b>（p10–p90）：
+      收盘后拿真实价回填，落在带内算命中，命中率与平均误差每天都在更新。
+      带越窄说明波动越小，不代表越准。
+    </div>
   </section>
 
   <!-- 今日复盘 -->
@@ -193,7 +207,7 @@ header #ptitle{font-size:14px;font-weight:600;margin:0}
           <input type="hidden" id="sPin">
         </div>
         <input type="file" id="sFiles" accept="image/*" multiple>
-        <textarea id="sText" placeholder="记: 买入 某某股份 1000股 4.14&#10;记: 卖出 某某银行 500股 4.58&#10;（写一句话直接进电脑的 inbox，不进投资会话）"></textarea>
+        <textarea id="sText" placeholder="记: 买入 某某股份 1000股 4.14&#10;记: 卖出 某某银行 500股 4.58&#10;（记一笔会累加到电脑 notes/ledger/ 下，按月归档；你说「调取」时我按时间抽出来读。现在分析会直接进投资会话）"></textarea>
         <button id="sGo" class="sendbtn">记一笔</button>
         <button id="sGoDsh" class="sendbtn" style="margin-top:8px;background:#1e2836">现在分析</button>
         <div class="hint" id="sMsg"></div>
@@ -227,7 +241,7 @@ const $ = (id) => document.getElementById(id);
 
 /* ── 分页路由（汉堡菜单） ───────────────────────────────── */
 const PAGES = {
-  overview: '总览', positions: '持仓明细', signals: '纪律线',
+  overview: '总览', positions: '持仓明细', signals: '纪律线', forecast: '预测',
   review: '今日复盘', logic: '我们的逻辑', send: '发给我', settings: '设置'
 };
 function openDrawer() { $('drawer').classList.add('on'); $('scrim').classList.add('on'); }
@@ -700,6 +714,55 @@ function wireSend2() {
     goDsh.disabled = false; goDsh.textContent = '现在分析';
   };
 }
+/* ── 预测渲染 ─────────────────────────────────────────── */
+function fcSvg(f, w = 112, h = 34) {
+  if (!f || !f.path) return '';
+  const pts = [{ m: 0, p10: f.last, p50: f.last, p90: f.last }, ...f.path];
+  const all = pts.flatMap((p) => [p.p10, p.p90]);
+  const lo = Math.min(...all), hi = Math.max(...all);
+  const sp = (hi - lo) || Math.abs(lo) * 0.001 || 0.001;
+  const X = (i) => (i / (pts.length - 1)) * w;
+  const Y = (v) => h - ((v - lo) / sp) * (h - 4) - 2;
+  const up = pts[pts.length - 1].p50 >= f.last;
+  const c = up ? '#e2504d' : '#2aa876';
+  const band = pts.map((p, i) => `${X(i)},${Y(p.p90)}`).join(' ')
+    + ' ' + pts.slice().reverse().map((p, i) => `${X(pts.length - 1 - i)},${Y(p.p10)}`).join(' ');
+  const mid = pts.map((p, i) => `${X(i)},${Y(p.p50)}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="vertical-align:middle">
+    <polygon points="${band}" fill="${c}" opacity=".14"/>
+    <polyline points="${mid}" fill="none" stroke="${c}" stroke-width="1.6"/></svg>`;
+}
+function fcCell(x) {
+  if (!x) return '<td class="dim">—</td>';
+  return `<td class="${cls(x.chg)}">${sgn(x.chg)}${fmt(x.chg, 2)}%
+    <div class="dim" style="font-size:11px">${fmt(x.p50, 3)} · ${fmt(x.p10, 2)}–${fmt(x.p90, 2)}</div></td>`;
+}
+function renderForecast(d) {
+  const box = $('fcBody'), top = $('fcTop');
+  if (!box) return;
+  const sm = (d.pred || {}).summary || {};
+  const one = (x, l) => x
+    ? `<b>${l}</b> 命中 ${x.hitRate}%（n=${x.n}）· 平均误差 ${x.mae}%`
+    : `<b>${l}</b> 样本不足`;
+  top.innerHTML = one(sm.h5m, '5分钟') + ' ｜ ' + one(sm.h1h, '1小时')
+    + ((sm.h5m || sm.h1h) ? '' : '　（还没攒到样本，收盘后开始累积）');
+  const block = (title, rows) => rows.length ? `
+    <div class="phead" style="margin-top:12px"><h2>${title}</h2></div>
+    <div class="tw"><table><thead><tr>
+      <th>名称</th><th>现价</th><th>5分钟</th><th>1小时</th><th>收盘前</th><th>路径</th>
+    </tr></thead><tbody>
+    ${rows.map((r) => {
+      const f = r.fc;
+      if (!f) return `<tr><td>${r.name}</td><td>${fmt(r.price, 3)}</td>
+        <td colspan="4" class="dim">无分时数据（休市或抓取失败）</td></tr>`;
+      return `<tr><td>${r.name}</td><td>${fmt(r.price, 3)}</td>
+        ${fcCell(f.horizons.h5m)}${fcCell(f.horizons.h1h)}${fcCell(f.horizons.hClose)}
+        <td>${fcSvg(f)}</td></tr>`;
+    }).join('')}
+    </tbody></table></div>` : '';
+  box.innerHTML = block('A股', d.rows.a || []) + block('新加坡', d.rows.sg || []);
+}
+
 function render(d) {
   $('gate').classList.add('hidden');
   $('hdr').classList.remove('hidden');
@@ -745,6 +808,7 @@ function render(d) {
       <div class="s">3 秒刷新 · 工作日 9:00–18:00</div></div>` : ''}`;
 
   $('rows').innerHTML = d.rows.a.map(renderRow).join('') + d.rows.sg.map(renderRow).join('');
+  try { renderForecast(d); } catch (e) { const b = $('fcBody'); if (b) b.innerHTML = '<div class="sig watch">预测渲染失败：' + e.message + '</div>'; }
 
   $('signals').innerHTML = d.signals.map(s => `
     <div class="sig ${s.level}">

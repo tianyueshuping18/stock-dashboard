@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 // 2026-12-03 全链路审计：字段解析统一收到 quote-fields.mjs（生产与 verify-quotes.mjs 共用），
 // 这里只负责抓网络 + 组装。字段位说明见该文件的注释。
 import { TENCENT_QUOTE_URL, parseTencentQuotes, yahooChartUrl, yahooFields, amplitudeOf } from './quote-fields.mjs';
+import { attachForecast } from './forecast.mjs';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 // 2026-12-03 修「隐藏启动的 collector 一写 stdout 就 EPIPE 退出」：
@@ -240,8 +241,19 @@ async function tick() {
   let indexes = [];
   try { indexes = await fetchIndexes(); } catch (e) { /* 大盘失败不影响个股 */ }
 
-  const aRows = buildRows(aQuotes, heldA, 'CNY');
-  const sgRows = buildRows(sgQuotes, heldSg, 'SGD');
+  let aRows = buildRows(aQuotes, heldA, 'CNY');
+  let sgRows = buildRows(sgQuotes, heldSg, 'SGD');
+
+  // 2026-12-12：盘中预测。只在对应市场开市时算，休市不出预测（避免拿静止价伪造预测）。
+  try {
+    const mtc = (closeHHMM) => {
+      const h = Number(String(closeHHMM).slice(0, 2)), m = Number(String(closeHHMM).slice(2));
+      const nowH = Number(t.hhmm.slice(0, 2)), nowM = Number(t.hhmm.slice(3, 5));
+      return (h * 60 + m) - (nowH * 60 + nowM);
+    };
+    if (mk.a) aRows = await Promise.all(aRows.map((r) => attachForecast(r, 'CN', mtc('1500'))));
+    if (mk.sg) sgRows = await Promise.all(sgRows.map((r) => attachForecast(r, 'SG', mtc('1700'))));
+  } catch (e) { logLine('forecast 失败: ' + (e?.message || e)); }
   const watchRows = [
     ...buildRows(waQuotes, watchA, 'CNY'),
     ...buildRows(wsQuotes, watchS, 'SGD')
