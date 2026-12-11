@@ -44,7 +44,18 @@ jobs:
         run: node ci/prepare.mjs
 
       - name: 抓盘面（collector 是常驻进程，这里限时 45 秒抓两轮就退出）
-        run: timeout 45s node tools/live/collector.mjs || true
+        # 2026-12-12：原来 `|| true` 把 collector 的崩溃一起吞了，失败点被推到下一步，
+        # 报出来的是 "ENOENT live.json"，读不出真因（真因是 ERR_MODULE_NOT_FOUND）。
+        # 这里只保留"被 timeout 掐断"这一种可容忍退出码（124），其余必须当场点名。
+        run: |
+          set +e
+          timeout 45s node tools/live/collector.mjs; code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+            echo "::error::collector 异常退出 code=$code（查看上一条 node 报错）"
+            exit "$code"
+          fi
+          test -f tools/live/live.json || { echo "::error::collector 未产出 tools/live/live.json"; exit 1; }
 
       - name: 看一眼抓到了什么
         run: |
