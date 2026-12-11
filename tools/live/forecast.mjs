@@ -62,7 +62,7 @@ export function computeForecast(series, barMinutes, minutesToClose) {
 
   const recent = rets.slice(-12);
   const muRaw = recent.reduce((a, b) => a + b, 0) / recent.length;
-  const mu = muRaw * 0.15;                      // 强收缩：只信 15%
+  const mu = muRaw * 0.10;                      // 极强收缩：只信 10%（盘中漂移几乎不可测）
 
   const last = px[px.length - 1];
   const Z = 1.2816;                             // 80% 双边
@@ -72,7 +72,7 @@ export function computeForecast(series, barMinutes, minutesToClose) {
     const bars = minutes / barMinutes;
     let drift = mu * bars;
     const half = Z * sigma * Math.sqrt(bars);
-    drift = Math.max(-3 * half, Math.min(3 * half, drift));   // 漂移不许超出 3σ
+    drift = Math.max(-0.5 * half, Math.min(0.5 * half, drift)); // 中位路径最多偏离 0.5σ，避免把噪声外推成趋势
     const p50 = last * Math.exp(drift);
     return {
       minutes,
@@ -94,7 +94,7 @@ export function computeForecast(series, barMinutes, minutesToClose) {
     const bars = m / barMinutes;
     let drift = mu * bars;
     const half = Z * sigma * Math.sqrt(bars);
-    drift = Math.max(-3 * half, Math.min(3 * half, drift));
+    drift = Math.max(-0.5 * half, Math.min(0.5 * half, drift));
     const p50 = last * Math.exp(drift);
     path.push({ m: Math.round(m), p10: p50 * Math.exp(-half), p50, p90: p50 * Math.exp(half) });
   }
