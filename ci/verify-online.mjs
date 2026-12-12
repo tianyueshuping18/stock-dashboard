@@ -4,7 +4,7 @@
 //   仓库是公开的，Actions 日志也是公开的。**这里一个持仓事实都不许出现**——
 //   不写股票代码、不写股数、不写金额、不写总资产。旧版把总市值与三只代码写死在本文件里，
 //   等于把持仓结构公开，已全部删除。
-//   有价值的口径校验（6 行一致、市值 REDACTED、标的C N 股）留在本机
+//   有价值的口径校验（行数一致、市值、单只股数）留在本机
 //   ~/work/tools/live/verify-inputs.mjs，不进仓库。
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
