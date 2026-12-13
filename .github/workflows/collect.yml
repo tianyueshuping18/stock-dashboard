@@ -8,7 +8,14 @@ name: stock-collect
 #   排队得很厉害——12-11 六次成功运行的间隔是 97/101/39/123/105 分钟，不是 5 分钟。
 #   加密 cron 没用，它会把密集的 cron 合并或丢弃。
 #   改成「少触发、任务内部自己循环」：cron 只在窗口起点触发两次，job 内部每 5 分钟
-#   抓一次，总共跑 loop_minutes 分钟。公开仓库的 Actions 分钟数不计费。
+#   抓一次。公开仓库的 Actions 分钟数不计费。
+#
+#   2026-12-13 二次修正（6 小时硬顶）：
+#   GitHub 托管 runner 单个 job 最多 6 小时(360 分钟)，09:00–17:15 是 495 分钟，
+#   一个 job 装不下。所以循环上限设 335 分钟（留 25 分钟余量给 checkout/prepare），
+#   截止时间 = min(开工+335 分钟, 今天 17:15 SGT)。
+#   09:00 开工 → 14:35 干净收工 → 第二个 job(13:00 就排上了队)接手 → 抓到 17:15。
+#   关键是"干净收工"：让 GitHub 在 6 小时处强杀会变红叉，自己退就没事。
 #
 #   发布（publish）默认每 2 轮一次＝10 分钟一次，因为 GitHub Pages 有
 #   「每小时约 10 次构建」的软上限，5 分钟一发会被丢构建。
@@ -18,7 +25,9 @@ on:
   schedule:
     # GitHub 的 cron 是 UTC，新加坡/北京时间 = UTC+8。
     # 09:00 SGT → 01:00 UTC；13:00 SGT → 05:00 UTC。
-    # 每个 job 内部循环 285 分钟：09:00–13:45 与 13:00–17:45 有重叠，合起来盖住 09:00–17:45。
+    # 两个触发点接力：第一个 job 干满 335 分钟就自己退，第二个 job 因 concurrency
+    # 一直在排队，等第一个退场立刻接手，接到今天 17:15 SGT 为止。
+    # 若第一个 job 被 GitHub 整个丢掉，第二个在 13:00 自己起，仍然盖住下午。
     - cron: '0 1 * * 1-5'
     - cron: '0 5 * * 1-5'
   workflow_dispatch:        # 手动触发
@@ -28,7 +37,7 @@ on:
         type: boolean
         default: false
       loop_minutes:
-        description: '循环抓取多少分钟（0=单轮。手动验证用 6，正式用 285）'
+        description: '循环抓取多少分钟（0=单轮。手动验证用 6，正式用 335）'
         type: string
         default: '0'
 
@@ -42,7 +51,7 @@ permissions:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 360   # job 内部最长循环 285 分钟，留足 checkout/prepare 的余量
+    timeout-minutes: 350   # GitHub 单个 job 硬上限 6 小时(360分)；循环自身 335 分钟就收工，留余量
     env:
       TZ: Asia/Singapore   # runner 默认 UTC，collector 按时区判断开市
     steps:
@@ -74,13 +83,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_OWNER: tianyueshuping18
           GH_REPO: stock-dashboard
-          LOOP_MINUTES: ${{ inputs.loop_minutes || '285' }}
+          LOOP_MINUTES: ${{ inputs.loop_minutes || '335' }}
           PUBLISH_EVERY: '2'
         run: |
           set +e
-          DEADLINE=$(( $(date +%s) + LOOP_MINUTES * 60 ))
+          NOW_TS=$(date +%s)
+          DEADLINE=$(( NOW_TS + LOOP_MINUTES * 60 ))
+          # 正式长循环的截止 = min(开工 + 335 分钟, 今天 17:15 SGT)，两个都取严的那个：
+          #  · 17:15 是收盘收工点（SG 17:00 收盘，留 15 分钟缓冲）；
+          #  · +335 是 6 小时硬顶（360 分钟）之下的安全线，必须自己先退，
+          #    被平台强杀会让公开仓库留一个红叉。
+          # 用 min 而不是"有 17:15 就用 17:15"：09:00 开工时 17:15 是 495 分钟后，
+          # 直接取 17:15 会撞 6 小时上限。
+          if [ "$LOOP_MINUTES" -ge 60 ]; then
+            CLOSE_TS=$(TZ=Asia/Singapore date -d 'today 17:15' +%s 2>/dev/null || echo "$DEADLINE")
+            if [ "$CLOSE_TS" -gt "$NOW_TS" ] && [ "$CLOSE_TS" -lt "$DEADLINE" ]; then DEADLINE=$CLOSE_TS; fi
+            echo "截止时间：$(TZ=Asia/Singapore date -d @"$DEADLINE" '+%Y-%m-%d %H:%M:%S %Z')（开工+$(( (DEADLINE-NOW_TS)/60 )) 分钟）"
+          fi
           ROUND=0
-          echo "本轮计划循环 ${LOOP_MINUTES} 分钟，每 ${PUBLISH_EVERY} 轮发布一次"
+          echo "本轮计划循环 ${LOOP_MINUTES} 分钟，实际截止按上面时间，每 ${PUBLISH_EVERY} 轮发布一次"
           while : ; do
             ROUND=$((ROUND+1))
             echo "── 第 ${ROUND} 轮  $(date -u +%H:%M:%SZ) ──"
