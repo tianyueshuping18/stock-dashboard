@@ -109,6 +109,15 @@ jobs:
 
             [ "$(date +%s)" -ge "$DEADLINE" ] && { echo "循环时间到，结束"; break; }
 
+            # 只在正式长循环里按时段收工；手动短测（loop<60）不受影响，
+            # 否则晚上做验证会被这条直接掐断。
+            if [ "$LOOP_MINUTES" -ge 60 ]; then
+              NOW=$(TZ=Asia/Singapore date +%H%M)
+              if [ "$NOW" -ge "1715" ] || [ "$NOW" -le "0850" ]; then
+                echo "已过 17:15 或未到 08:50（SGT ${NOW}），结束循环"; break
+              fi
+            fi
+
             # 对齐到下一个 5 分钟边界
             sleep $(( 300 - $(date +%s) % 300 ))
           done
