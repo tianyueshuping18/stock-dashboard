@@ -386,11 +386,14 @@ async function main() {
     if (m >= 12 * 60 && m < 13 * 60) continue;   // 午休不推
     const hh = String(Math.floor(m / 60)).padStart(2, '0');
     const mm = String(m % 60).padStart(2, '0');
-    const label = m === 9 * 60 + 30 ? 'A股开盘'
+    const label = m === 9 * 60 ? '早盘'
       : m === 13 * 60 ? '午盘开盘'
       : m === 15 * 60 ? 'A股收盘'
       : '盘面';
-    slots.push({ id: 't' + hh + mm, from: m, to: m + 6, title: `${hh}:${mm} ${label}` });
+    // 2026-12-13：窗口原本只有 6 分钟宽（m+6），而 GitHub cron 实测会延迟 5–20 分钟，
+    // 大部分轮次直接落在窗口外 → 定时简报长期漏发。改成整段覆盖到下一档，
+    // 由 st.slot[key] 保证每档每天只推一次，不会因为窗口变宽而重复。
+    slots.push({ id: 't' + hh + mm, from: m, to: m + 59, title: `${hh}:${mm} ${label}` });
   }
   if (wd) {
     for (const sl of slots) {
