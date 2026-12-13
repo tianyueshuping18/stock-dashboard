@@ -160,17 +160,35 @@ async function main() {
 
   // 3) 组织数据并加密
   const live = JSON.parse(readFileSync(join(DIR, 'live.json'), 'utf8'));
-  const note = existsSync(join(DIR, 'note.md')) ? readFileSync(join(DIR, 'note.md'), 'utf8') : '';
+  const noteRaw = existsSync(join(DIR, 'note.md')) ? readFileSync(join(DIR, 'note.md'), 'utf8') : '';
+  const review = existsSync(join(DIR, 'review.md')) ? readFileSync(join(DIR, 'review.md'), 'utf8') : '';
+  // note.md 是 prepare.mjs 从 note.enc 解出来的（含策略本体），review.md 是当日自动复盘。
+  // 两者合并：复盘在前、策略在后，页面按 '【我们的炒股逻辑' 切开分两页显示。
+  const logicCut = noteRaw.indexOf('【我们的炒股逻辑');
+  const note = [review.trim(), (logicCut >= 0 ? noteRaw.slice(logicCut) : noteRaw).trim()]
+    .filter(Boolean).join('\n\n');
   const beat = new Date().toISOString();
   // 预测打分（best-effort，失败不影响发布）
   let predHistory = [];
+  let prevPayload = null;
   try {
-    const prevPayload = await loadPrevPayload(password);
+    prevPayload = await loadPrevPayload(password);
     const prevHist = Array.isArray(prevPayload?.pred?.history) ? prevPayload.pred.history : [];
     const liveRows = [...(live.a || []), ...(live.sg || [])];
     const { scored } = scorePrev(prevPayload, liveRows);
     predHistory = [...prevHist, ...scored].slice(-240);
   } catch (e) { console.log('· 预测打分跳过: ' + (e?.message || e)); }
+
+  // 保留《我们的炒股逻辑》那一段：daily-review 只写"今日复盘"前半段，
+  // 后半段（策略本体）从上一版 data.enc 里继承，否则每次收盘都会把它冲掉。
+  let noteOut = note;
+  try {
+    const prevNote = prevPayload?.note || '';
+    const cut = prevNote.indexOf('【我们的炒股逻辑');
+    if (cut >= 0 && !String(noteOut).includes('【我们的炒股逻辑')) {
+      noteOut = String(noteOut).trimEnd() + '\n\n' + prevNote.slice(cut);
+    }
+  } catch { /* 继承失败就只发当日复盘 */ }
 
   const payload = {
     pred: { history: predHistory, summary: summarize(predHistory) },
@@ -182,7 +200,7 @@ async function main() {
     totals: live.totals,
     signals: live.signals,
     indexes: live.indexes || [],
-    note,
+    note: noteOut,
     ntfy: (existsSync(join(DIR, '.ntfy_topic')) ? readFileSync(join(DIR, '.ntfy_topic'), 'utf8').trim() : null)
   };
 

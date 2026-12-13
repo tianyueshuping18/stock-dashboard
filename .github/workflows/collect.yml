@@ -69,7 +69,7 @@ jobs:
             console.log('信号', j.signals.length);
           "
 
-      - name: 生成当日复盘（写 note.md，随后被加密进页面）
+      - name: 生成当日复盘（写 review.md，随后与策略正文合并加密进页面）
         run: node tools/live/daily-review.mjs || true
 
       - name: 纪律线到点推手机

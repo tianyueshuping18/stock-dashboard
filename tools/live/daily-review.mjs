@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const LIVE = join(DIR, 'live.json');
-const OUT = join(DIR, 'note.md');
+const OUT = join(DIR, 'review.md');
 
 if (!existsSync(LIVE)) { console.error('缺少 live.json，跳过复盘'); process.exit(0); }
 
@@ -53,4 +53,4 @@ if (pred?.fc?.horizons?.hClose) {
 out.push('（此段由数据自动生成；判断与操作结论在投资会话里给，不写进页面。）');
 
 writeFileSync(OUT, out.join('\n'), 'utf8');
-console.log(`✓ note.md 已生成（${out.length} 行）`);
+console.log(`✓ review.md 已生成（${out.length} 行）`);
