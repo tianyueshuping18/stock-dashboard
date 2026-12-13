@@ -2,25 +2,35 @@ name: stock-collect
 
 # 云端只管两件事：抓盘面 + 到点推手机。不写分析（分析要模型，留在本机）。
 # 这样电脑关机/休眠时，网站数据仍然新鲜，纪律线照样响。
+#
+# 2026-12-13 架构改动（重要）：
+#   原来靠 cron `*/5` 想在交易时段每 5 分钟跑一次。实测 GitHub 免费版把 schedule
+#   排队得很厉害——12-11 六次成功运行的间隔是 97/101/39/123/105 分钟，不是 5 分钟。
+#   加密 cron 没用，它会把密集的 cron 合并或丢弃。
+#   改成「少触发、任务内部自己循环」：cron 只在窗口起点触发两次，job 内部每 5 分钟
+#   抓一次，总共跑 loop_minutes 分钟。公开仓库的 Actions 分钟数不计费。
+#
+#   发布（publish）默认每 2 轮一次＝10 分钟一次，因为 GitHub Pages 有
+#   「每小时约 10 次构建」的软上限，5 分钟一发会被丢构建。
+#   抓取仍是 5 分钟一次，页面上的数据最多比实时晚 10 分钟。
 
 on:
   schedule:
-    # GitHub 的 cron 是 UTC。新加坡/北京时间 = UTC+8。
-    # A股 09:30-11:30 → UTC 01:30-03:30；13:00-15:00 → UTC 05:00-07:00
-    # 每 10 分钟跑一次（GitHub 免费额度足够，且它本身会有几分钟延迟）
-    # A股：09:30-11:30（UTC 01:30-03:30）、13:00-15:00（UTC 05:00-07:00）
-    # 新加坡：09:00-12:00（UTC 01:00-04:00）、13:00-17:00（UTC 05:00-09:00）
-    # 两个市场合并取并集：UTC 01:00-04:00 与 05:00-09:00
-    # 2026-12-12：按 YG 要求改为每 5 分钟（UTC 01:00–08:55 = SGT 09:00–16:55）
-    # 注：GitHub 免费版 cron 会被排队，实测常在 5–20 分钟之间，做不到严格 5 分钟
-    - cron: '*/5 1-4 * * 1-5'
-    - cron: '*/5 5-8 * * 1-5'
-  workflow_dispatch:        # 手动触发；勾 test_push 只发一条测试推送，不跑采集
+    # GitHub 的 cron 是 UTC，新加坡/北京时间 = UTC+8。
+    # 09:00 SGT → 01:00 UTC；13:00 SGT → 05:00 UTC。
+    # 每个 job 内部循环 285 分钟：09:00–13:45 与 13:00–17:45 有重叠，合起来盖住 09:00–17:45。
+    - cron: '0 1 * * 1-5'
+    - cron: '0 5 * * 1-5'
+  workflow_dispatch:        # 手动触发
     inputs:
       test_push:
         description: '只发一条 ntfy 测试推送（验证手机能不能收到）'
         type: boolean
         default: false
+      loop_minutes:
+        description: '循环抓取多少分钟（0=单轮。手动验证用 6，正式用 285）'
+        type: string
+        default: '0'
 
 concurrency:
   group: stock-collect
@@ -32,7 +42,7 @@ permissions:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 360   # job 内部最长循环 285 分钟，留足 checkout/prepare 的余量
     env:
       TZ: Asia/Singapore   # runner 默认 UTC，collector 按时区判断开市
     steps:
@@ -50,60 +60,63 @@ jobs:
           NTFY_IP: ${{ secrets.NTFY_IP }}
         run: node ci/prepare.mjs
 
-      - name: 抓盘面（collector 是常驻进程，这里限时 45 秒抓两轮就退出）
-        # 2026-12-12：原来 `|| true` 把 collector 的崩溃一起吞了，失败点被推到下一步，
-        # 报出来的是 "ENOENT live.json"，读不出真因（真因是 ERR_MODULE_NOT_FOUND）。
-        # 这里只保留"被 timeout 掐断"这一种可容忍退出码（124），其余必须当场点名。
+      - name: 测试推送（仅手动勾选时执行，不跑采集）
+        if: ${{ inputs.test_push == true }}
+        env:
+          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
+        run: node tools/live/notify.mjs --test
+
+      # 主循环：每 5 分钟一轮；每 2 轮发布一次（Pages 构建频率限制）
+      - name: 循环抓取
+        if: ${{ inputs.test_push != true }}
+        env:
+          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_OWNER: tianyueshuping18
+          GH_REPO: stock-dashboard
+          LOOP_MINUTES: ${{ inputs.loop_minutes || '285' }}
+          PUBLISH_EVERY: '2'
         run: |
           set +e
-          timeout 45s node tools/live/collector.mjs; code=$?
-          set -e
-          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
-            echo "::error::collector 异常退出 code=$code（查看上一条 node 报错）"
-            exit "$code"
-          fi
-          test -f tools/live/live.json || { echo "::error::collector 未产出 tools/live/live.json"; exit 1; }
+          DEADLINE=$(( $(date +%s) + LOOP_MINUTES * 60 ))
+          ROUND=0
+          echo "本轮计划循环 ${LOOP_MINUTES} 分钟，每 ${PUBLISH_EVERY} 轮发布一次"
+          while : ; do
+            ROUND=$((ROUND+1))
+            echo "── 第 ${ROUND} 轮  $(date -u +%H:%M:%SZ) ──"
 
-      - name: 看一眼抓到了什么
-        run: |
-          node -e "
-            const fs=require('fs');
-            const j=JSON.parse(fs.readFileSync('tools/live/live.json','utf8'));
-            console.log('clock', j.clock, '开市', JSON.stringify(j.market));
-            console.log('rows', 'a='+(j.a||[]).length, 'sg='+(j.sg||[]).length, 'watch='+(j.watch||[]).length, 'indexes='+(j.indexes||[]).length, 'total='+(['a','sg','watch','indexes'].reduce((n,k)=>n+((j[k]||[]).length),0)));
-            console.log('信号', j.signals.length);
-          "
+            timeout 45s node tools/live/collector.mjs; code=$?
+            if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+              echo "::error::collector 异常退出 code=$code（查看上一条 node 报错）"; exit "$code"
+            fi
+            test -f tools/live/live.json || { echo "::error::collector 未产出 live.json"; exit 1; }
 
-      - name: 生成当日复盘（写 review.md，随后与策略正文合并加密进页面）
-        run: node tools/live/daily-review.mjs || true
+            node -e "
+              const j=require('./tools/live/live.json');
+              console.log('clock',j.clock,'开市',JSON.stringify(j.market),
+                'rows a='+(j.a||[]).length+' sg='+(j.sg||[]).length,'信号',(j.signals||[]).length);
+            " || true
 
-      - name: 纪律线到点推手机
-        env:
-          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
-        run: |
-          if [ "${{ inputs.test_push }}" = "true" ]; then
-            node tools/live/notify.mjs --test
-          else
+            node tools/live/daily-review.mjs || true
             node tools/live/notify.mjs || true
-          fi
+            node ci/carry-tunnel.mjs || true
 
-      - name: 继承隧道地址（否则云端那份会丢掉手机上传入口）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_OWNER: tianyueshuping18
-          GH_REPO: stock-dashboard
-          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
-        run: node ci/carry-tunnel.mjs || true
+            if [ $(( ROUND % PUBLISH_EVERY )) -eq 0 ] || [ "$ROUND" -eq 1 ]; then
+              node tools/live/publish.mjs --force || true
+            else
+              echo "（本轮不发布，攒到第 $(( (ROUND / PUBLISH_EVERY + 1) * PUBLISH_EVERY )) 轮）"
+            fi
 
-      - name: 加密并上传网站数据
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_OWNER: tianyueshuping18
-          GH_REPO: stock-dashboard
-        run: node tools/live/publish.mjs --force
+            [ "$(date +%s)" -ge "$DEADLINE" ] && { echo "循环时间到，结束"; break; }
 
-      # 把已经推过哪条信号的状态存回仓库，避免每 10 分钟重复轰手机
+            # 对齐到下一个 5 分钟边界
+            sleep $(( 300 - $(date +%s) % 300 ))
+          done
+          echo "循环结束，共 ${ROUND} 轮"
+
+      # 把已经推过哪条信号的状态存回仓库，避免重复轰手机
       - name: 保存推送状态
+        if: ${{ inputs.test_push != true }}
         run: |
           if [ -f tools/live/.notified.json ]; then
             git config user.name  "stock-collect-bot"
